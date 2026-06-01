@@ -1,0 +1,4 @@
+apps/wasmtime-sqlite-demo/target/
+example
+qemu-lab
+.DS_Store
