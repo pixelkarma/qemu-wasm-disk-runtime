@@ -1,4 +1,4 @@
-apps/wasmtime-sqlite-demo/target/
+apps/wasmtime-csv-demo/target/
 example
 qemu-lab
 .DS_Store

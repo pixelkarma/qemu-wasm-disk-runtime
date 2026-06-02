@@ -11,8 +11,8 @@ DATA_IMAGE="$OUTPUT_DIR/data.img"
 START_SCRIPT="$OUTPUT_DIR/start.sh"
 APP_SIZE="${APP_SIZE:-64M}"
 DATA_SIZE="${DATA_SIZE:-128M}"
-WASMTIME_APP_DIR="${WASMTIME_APP_DIR:-$SCRIPT_DIR/../apps/wasmtime-sqlite-demo}"
-WASMTIME_APP_WASM="$WASMTIME_APP_DIR/target/wasm32-wasip1/release/wasmtime_sqlite_demo.wasm"
+WASMTIME_APP_DIR="${WASMTIME_APP_DIR:-$SCRIPT_DIR/../apps/wasmtime-csv-demo}"
+WASMTIME_APP_WASM="$WASMTIME_APP_DIR/target/wasm32-wasip1/release/wasmtime_csv_demo.wasm"
 LAB_DIR="${LAB_DIR:-$SCRIPT_DIR/../qemu-lab}"
 WASI_SDK_VERSION="${WASI_SDK_VERSION:-26}"
 WASI_SDK_FULL_VERSION="${WASI_SDK_FULL_VERSION:-26.0}"
@@ -98,6 +98,27 @@ create_raw_image() {
   "$QEMU_IMG_BIN" create -f raw "$path" "$size" >/dev/null
 }
 
+format_data_image() {
+  local mkfs_ext4_bin
+
+  case "$(uname -s)" in
+    Darwin)
+      mkfs_ext4_bin="$(brew --prefix e2fsprogs 2>/dev/null)/sbin/mkfs.ext4"
+      need_file "$mkfs_ext4_bin"
+      ;;
+    Linux)
+      mkfs_ext4_bin="${MKFS_EXT4_BIN:-mkfs.ext4}"
+      need_cmd "$mkfs_ext4_bin"
+      ;;
+    *)
+      printf 'unsupported host OS for ext4 formatting: %s\n' "$(uname -s)" >&2
+      exit 1
+      ;;
+  esac
+
+  "$mkfs_ext4_bin" -F -L STATE "$DATA_IMAGE" >/dev/null
+}
+
 write_app_init() {
   local init_dst="$1"
   cat >"$init_dst" <<'EOF'
@@ -124,11 +145,11 @@ done
 
 LOG_DIR="$STATE_DIR/logs"
 LOG_FILE="$LOG_DIR/wasmtime.log"
-DB_FILE="$STATE_DIR/requests.db"
+CSV_FILE="$STATE_DIR/requests.csv"
 
-mkdir -p "$LOG_DIR" "$STATE_DIR/cache" "$(dirname "$DB_FILE")"
-echo "starting Wasmtime SQLite service on :3000" >>"$LOG_FILE"
-echo "sqlite database: $DB_FILE" >>"$LOG_FILE"
+mkdir -p "$LOG_DIR" "$STATE_DIR/cache" "$(dirname "$CSV_FILE")"
+echo "starting Wasmtime CSV service on :3000" >>"$LOG_FILE"
+echo "csv log file: $CSV_FILE" >>"$LOG_FILE"
 
 cd "$STATE_DIR"
 export PATH="/srv/utils/bin:$PATH"
@@ -252,12 +273,28 @@ DATA_IMAGE="\$DIR/data.img"
 QEMU_BIN="\${QEMU_BIN:-qemu-system-x86_64}"
 HOST_PORT="\${HOST_PORT:-3000}"
 GUEST_PORT="\${GUEST_PORT:-3000}"
+SHUTDOWN_HOST_PORT="\${SHUTDOWN_HOST_PORT:-3022}"
+SHUTDOWN_GUEST_PORT="\${SHUTDOWN_GUEST_PORT:-3022}"
 
 need_cmd() {
   if ! command -v "\$1" >/dev/null 2>&1; then
     printf 'missing required command: %s\n' "\$1" >&2
     exit 1
   fi
+}
+
+send_shutdown() {
+  need_cmd python3
+
+  python3 - "\$SHUTDOWN_HOST_PORT" <<'PY'
+import socket
+import sys
+
+port = int(sys.argv[1])
+
+with socket.create_connection(("127.0.0.1", port), timeout=5):
+    print("sent guest shutdown request")
+PY
 }
 
 select_accel() {
@@ -288,6 +325,11 @@ select_accel() {
 need_cmd "\$QEMU_BIN"
 need_cmd python3
 
+if [ "\${1:-run}" = "shutdown" ]; then
+  send_shutdown
+  exit 0
+fi
+
 for path in "\$ISO_PATH" "\$UTILS_IMAGE" "\$APP_IMAGE" "\$DATA_IMAGE"; do
   if [ ! -f "\$path" ]; then
     printf 'missing required file: %s\n' "\$path" >&2
@@ -297,7 +339,7 @@ done
 
 ACCEL="\$(select_accel)"
 
-python3 - "\$QEMU_BIN" "\$ISO_PATH" "\$UTILS_IMAGE" "\$APP_IMAGE" "\$DATA_IMAGE" "\$ACCEL" "\$HOST_PORT" "\$GUEST_PORT" <<'PY'
+python3 - "\$QEMU_BIN" "\$ISO_PATH" "\$UTILS_IMAGE" "\$APP_IMAGE" "\$DATA_IMAGE" "\$ACCEL" "\$HOST_PORT" "\$GUEST_PORT" "\$SHUTDOWN_HOST_PORT" "\$SHUTDOWN_GUEST_PORT" <<'PY'
 import os
 import re
 import select
@@ -305,7 +347,7 @@ import subprocess
 import sys
 import time
 
-qemu_bin, iso_path, utils_image, app_image, data_image, accel, host_port, guest_port = sys.argv[1:]
+qemu_bin, iso_path, utils_image, app_image, data_image, accel, host_port, guest_port, shutdown_host_port, shutdown_guest_port = sys.argv[1:]
 
 cmd = [
     qemu_bin,
@@ -314,13 +356,14 @@ cmd = [
     "-smp", "1",
     "-machine", f"accel={accel}",
     "-cpu", "max",
-    "-nic", f"user,model=virtio-net-pci,hostfwd=tcp::{host_port}-:{guest_port}",
+    "-nic", f"user,model=virtio-net-pci,hostfwd=tcp::{host_port}-:{guest_port},hostfwd=tcp::" +
+            f"{shutdown_host_port}-:{shutdown_guest_port}",
     "-display", "none",
     "-monitor", "none",
     "-serial", "stdio",
     "-cdrom", iso_path,
     "-boot", "d",
-    "-drive", f"file={data_image},if=virtio,format=raw",
+    "-drive", f"file={data_image},if=virtio,format=raw,cache=directsync",
     "-drive", f"file={app_image},if=virtio,format=raw,readonly=on",
     "-drive", f"file={utils_image},if=virtio,format=raw,readonly=on",
 ]
@@ -360,10 +403,27 @@ while proc.poll() is None:
         send("apk update\n")
         send("apk add --no-cache e2fsprogs e2fsprogs-extra libgcc socat util-linux\n")
         send("mkdir -p /srv/state /srv/app /srv/utils\n")
-        send("if ! blkid /dev/vda >/dev/null 2>&1; then mkfs.ext4 -F -L STATE /dev/vda; fi\n")
+        send("if ! blkid /dev/vda >/dev/null 2>&1; then\n")
+        send("  echo 'state disk is missing a recognizable filesystem; refusing to format automatically'\n")
+        send("  poweroff -f || halt -f || exit 1\n")
+        send("fi\n")
+        send("if ! tune2fs -l /dev/vda >/dev/null 2>&1; then\n")
+        send("  echo 'state disk is unreadable; refusing to continue'\n")
+        send("  poweroff -f || halt -f || exit 1\n")
+        send("fi\n")
+        send("if tune2fs -l /dev/vda | grep -q 'Filesystem state:[[:space:]]*clean'; then\n")
+        send("  echo 'state disk is clean'\n")
+        send("else\n")
+        send("  echo 'state disk needs repair; running e2fsck'\n")
+        send("  if ! e2fsck -p /dev/vda && ! e2fsck -y /dev/vda; then\n")
+        send("    echo 'state disk repair failed; powering off'\n")
+        send("    poweroff -f || halt -f || exit 1\n")
+        send("  fi\n")
+        send("fi\n")
         send("mount -t ext4 /dev/vda /srv/state\n")
         send("mount -o ro /dev/vdb /srv/app\n")
         send("mount -o ro /dev/vdc /srv/utils\n")
+        send("socat TCP-LISTEN:%s,reuseaddr,fork EXEC:'/sbin/poweroff',nofork &\n" % shutdown_guest_port)
         send("PATH=/srv/utils/bin:\$PATH wasmtime --version || true\n")
         send("addgroup -S app || true\n")
         send("adduser -S -D -H -h /home/app -G app app || true\n")
@@ -399,6 +459,7 @@ build_wasmtime_app
 
 create_raw_image "$APP_IMAGE" "$APP_SIZE"
 create_raw_image "$DATA_IMAGE" "$DATA_SIZE"
+format_data_image
 
 case "$(uname -s)" in
   Darwin)

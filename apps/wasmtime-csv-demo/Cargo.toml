@@ -1,0 +1,7 @@
+[package]
+name = "wasmtime_csv_demo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+html-escape = "0.2"

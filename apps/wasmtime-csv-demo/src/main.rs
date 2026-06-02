@@ -1,7 +1,7 @@
 use html_escape::encode_text;
-use rusqlite::{params, Connection};
 use std::error::Error;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
@@ -22,36 +22,44 @@ fn render_response() -> Result<String, Box<dyn Error>> {
         .as_millis()
         .to_string();
 
-    let db = Connection::open("/srv/state/requests.db")?;
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS requests (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            requested_at_ms TEXT NOT NULL
-        )",
-        [],
-    )?;
-
+    let csv_path = "/srv/state/requests.csv";
     let is_warmup = fs::remove_file("/srv/state/.warmup").is_ok();
+
     if !is_warmup {
-        db.execute(
-            "INSERT INTO requests (requested_at_ms) VALUES (?)",
-            params![now_ms],
-        )?;
+        let mut csv_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(csv_path)?;
+        writeln!(csv_file, "request,{now_ms}")?;
+        csv_file.flush()?;
+        drop(csv_file);
     }
 
-    let mut stmt =
-        db.prepare("SELECT id, requested_at_ms FROM requests ORDER BY id DESC")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-    })?;
+    if File::open(csv_path).is_err() {
+        File::create(csv_path)?;
+    }
+
+    let csv_file = OpenOptions::new().read(true).open(csv_path)?;
+    let reader = BufReader::new(csv_file);
+
+    let mut request_rows = Vec::new();
+    for (index, line) in reader.lines().enumerate() {
+        let line = line?;
+        let mut parts = line.splitn(2, ',');
+        let _kind = parts.next();
+        let requested_at_ms = parts.next().unwrap_or("").trim();
+        if requested_at_ms.is_empty() {
+            continue;
+        }
+        request_rows.push((index + 1, requested_at_ms.to_string()));
+    }
 
     let mut table_rows = String::new();
-    for row in rows {
-        let (id, requested_at_ms) = row?;
+    for (id, requested_at_ms) in request_rows.iter().rev() {
         table_rows.push_str(&format!(
             "<tr><td>{}</td><td>{}</td></tr>",
             id,
-            encode_text(&requested_at_ms)
+            encode_text(requested_at_ms)
         ));
     }
 
@@ -60,7 +68,7 @@ fn render_response() -> Result<String, Box<dyn Error>> {
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Wasmtime SQLite Demo</title>
+  <title>Wasmtime CSV Demo</title>
   <style>
     body {{ font-family: sans-serif; max-width: 760px; margin: 48px auto; line-height: 1.45; }}
     table {{ border-collapse: collapse; width: 100%; }}
@@ -69,8 +77,8 @@ fn render_response() -> Result<String, Box<dyn Error>> {
   </style>
 </head>
 <body>
-  <h1>Wasmtime SQLite Demo</h1>
-  <p>This request was recorded in <code>/srv/state/requests.db</code>.</p>
+  <h1>Wasmtime CSV Demo</h1>
+  <p>This request was recorded in <code>/srv/state/requests.csv</code>.</p>
   <table>
     <thead><tr><th>ID</th><th>Timestamp ms since Unix epoch</th></tr></thead>
     <tbody>{}</tbody>

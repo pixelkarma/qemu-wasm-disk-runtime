@@ -2,9 +2,18 @@
 
 This project boots an immutable Alpine `virt` ISO, provisions the live VM over
 serial, mounts a small set of disk images, and runs a Rust WebAssembly app with
-Wasmtime.
+Wasmtime. There is no installed base OS disk. The ISO is never modified.
 
-There is no installed base OS disk. The ISO is never modified.
+## Durability Note
+
+This demo uses a writable `data.img` for persisted app state. If the VM is
+stopped uncleanly, such as by killing QEMU or otherwise forcing power loss, the
+guest filesystem may not flush its most recent writes durably into the image,
+and data visible in the running VM can be lost after restart. To avoid that,
+shut the guest down cleanly with `./start.sh shutdown`. Solving
+general crash-durability and forced-power-loss semantics is outside the scope of
+this project, which is focused on booting a VM and running an app, but this
+limitation should be noted when using the generated environment.
 
 ## Runtime Layout
 
@@ -46,8 +55,8 @@ The generated QEMU drive order is:
 `data.img`
 
 - blank raw disk image stored in the target folder
-- formatted as ext4 by the guest on first boot
-- stores `/srv/state/requests.db`
+- formatted as ext4 during the build
+- stores `/srv/state/requests.csv`
 - stores `/srv/state/logs/wasmtime.log`
 
 ## App Behavior
@@ -55,13 +64,13 @@ The generated QEMU drive order is:
 The Rust app source lives at:
 
 ```text
-apps/wasmtime-sqlite-demo
+apps/wasmtime-csv-demo
 ```
 
 The build compiles it to:
 
 ```text
-apps/wasmtime-sqlite-demo/target/wasm32-wasip1/release/wasmtime_sqlite_demo.wasm
+apps/wasmtime-csv-demo/target/wasm32-wasip1/release/wasmtime_csv_demo.wasm
 ```
 
 At runtime, `/srv/app/init` starts a small TCP listener with `socat`. Requests
@@ -75,18 +84,19 @@ wasmtime run --dir /srv/state /srv/app/app.wasm
 Before opening port `3000`, the init script runs the same Wasmtime command once
 and discards the response. This warms the Wasmtime module cache during boot so
 the browser's first visible request is not the cold compile path. The warmup run
-uses a temporary marker file so it does not insert a timestamp row.
+uses a temporary marker file so it does not append a timestamp row.
 
-The WASI module writes a timestamp row to:
+The WASI module appends a timestamp row to:
 
 ```text
-/srv/state/requests.db
+/srv/state/requests.csv
 ```
 
-and returns an HTML page listing all rows in that SQLite database.
+and returns an HTML page listing all rows in that CSV file.
 
 This is intentionally not `wasmtime serve`: the standard WASI HTTP proxy world
-does not expose filesystem access, while this demo needs SQLite on `data.img`.
+does not expose filesystem access, while this demo needs direct file access on
+`data.img`.
 
 ## Build
 
@@ -100,9 +110,11 @@ The build:
 
 1. downloads the Alpine ISO if missing
 2. builds `qemu-lab/utils.img` with Wasmtime `v45.0.0`
-3. downloads WASI SDK `26.0` if needed for compiling SQLite
+3. downloads WASI SDK `26.0` if needed for compiling the WASI app
 4. compiles the Rust WASI app
-5. creates `app.img`, `data.img`, and `start.sh`
+5. creates `app.img`
+6. creates and formats `data.img` as ext4 on the host
+7. creates `start.sh`
 
 The target folder contains only:
 
@@ -120,6 +132,13 @@ From the target folder:
 ./start.sh
 ```
 
+To request a clean guest shutdown from another host shell while the VM is
+running:
+
+```bash
+./start.sh shutdown
+```
+
 The VM runs in the foreground with serial boot output visible in the terminal.
 Host port `3000` is forwarded to guest port `3000`.
 
@@ -132,8 +151,8 @@ curl http://127.0.0.1:3000/
 Expected result:
 
 - the response is HTML
-- the page title is `Wasmtime SQLite Demo`
-- each request appends a row to `/srv/state/requests.db`
+- the page title is `Wasmtime CSV Demo`
+- each request appends a row to `/srv/state/requests.csv`
 - refreshing the page shows the accumulated timestamp rows
 
 Startup can be slow on Apple Silicon because the x86_64 VM is using TCG
@@ -151,7 +170,13 @@ The scripts assume these are already installed on the host:
 - `curl` or `wget`
 
 On macOS, image creation uses `hdiutil` and `newfs_msdos`.
+macOS also requires Homebrew `e2fsprogs` so the build can run `mkfs.ext4` on
+`data.img`:
 
-On Linux, image creation uses `mkfs.vfat`, `mcopy`, and `mmd`.
+```bash
+brew install e2fsprogs
+```
+
+On Linux, image creation uses `mkfs.vfat`, `mcopy`, `mmd`, and `mkfs.ext4`.
 
 On Windows, ha ha Windows?
