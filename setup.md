@@ -96,12 +96,6 @@ Run:
 ./build.sh
 ```
 
-Optional custom target folder:
-
-```bash
-./build.sh ./custom-output
-```
-
 The build:
 
 1. downloads the Alpine ISO if missing
@@ -117,9 +111,6 @@ app.img
 data.img
 start.sh
 ```
-
-The ISO and `utils.img` remain in `qemu-lab` and are referenced by absolute path
-from the generated `start.sh`.
 
 ## Run
 

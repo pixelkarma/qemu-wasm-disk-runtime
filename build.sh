@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-TARGET_DIR="${1:-$SCRIPT_DIR/example}"
+TARGET_DIR="$SCRIPT_DIR/example"
 APP_BUILDER="$SCRIPT_DIR/scripts/build-app-images.sh"
 UTILS_BUILDER="$SCRIPT_DIR/scripts/build-utils-image.sh"
 LAB_DIR="${LAB_DIR:-$SCRIPT_DIR/qemu-lab}"
